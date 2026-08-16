@@ -474,12 +474,17 @@ public final class XmlHelper {
      *  뒤집혀 HWP↔HWPX roundtrip 시 값이 토글되는 버그가 있었다.
      */
     public static int parsePageBreakType(String type) {
-        if (type == null || type.isEmpty()) return 1; // 기본값: DivideByCell (Hangul UI 기본 "셀 단위로 나눔")
+        // 공식 스펙 표 76은 "0=나누지 않음, 1=셀 단위, 2=나누지 않음"으로 값 2가
+        // 중복 표기된 오류가 있다. 실측 근거 (한컴 산출 양식.hwp ↔ 그 hwpx 페어):
+        //   binary 2 ↔ pageBreak="CELL"  — 실제 한/글에서 셀 단위로 나뉨
+        //   binary 1 을 쓰면 한/글 2010이 표를 통째로 다음 쪽으로 밀어
+        //   "표 앞에 큰 빈 공간" 증상이 남 (= HWPX "TABLE" 동작).
+        if (type == null || type.isEmpty()) return 2; // 기본값: 셀 단위로 나눔
         switch (type) {
-            case "NONE":   return 0;  // NoDivide   ("나누지 않음")
-            case "CELL":   return 1;  // DivideByCell ("셀 단위로 나눔")
-            case "TABLE":  return 2;  // Divide     ("쪽 경계에서 나눔" / "나눔")
-            default:       return 1;
+            case "NONE":   return 0;  // 나누지 않음
+            case "TABLE":  return 1;  // 표 전체를 다음 쪽으로
+            case "CELL":   return 2;  // 셀 단위로 나눔
+            default:       return 2;
         }
     }
 

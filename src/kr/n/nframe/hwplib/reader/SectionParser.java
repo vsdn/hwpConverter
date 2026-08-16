@@ -232,7 +232,7 @@ public class SectionParser {
      * run 내부의 단일 항목: 텍스트 또는 컨트롤.
      */
     private static class RunItem {
-        enum Type { TEXT, SECTION_DEF, COLUMN_DEF, TABLE, PICTURE, FIELD, FIELD_END, PAGE_NUM_POS, HEADER_FOOTER, TAB }
+        enum Type { TEXT, SECTION_DEF, COLUMN_DEF, TABLE, PICTURE, FIELD, FIELD_END, PAGE_NUM_POS, HEADER_FOOTER, TAB, MARKPEN_BEGIN, MARKPEN_END }
         Type type;
         String text;          // TEXT 타입용
         Control control;      // 컨트롤 타입용
@@ -241,6 +241,7 @@ public class SectionParser {
         int tabWidth;         // TAB 타입용: HWPUNIT 단위 탭 너비
         int tabLeader;        // TAB 타입용: leader 타입
         int tabType;          // TAB 타입용: 탭 타입 (0=left,1=right,2=center,3=decimal)
+        int markpenColor;     // MARKPEN_BEGIN 타입용: 24-bit BGR 색상
     }
 
     /**
@@ -388,6 +389,19 @@ public class SectionParser {
                     RunItem item = new RunItem();
                     item.type = RunItem.Type.TEXT;
                     item.text = String.valueOf(CHAR_FWSPACE);
+                    ri.items.add(item);
+                } else if ("markpenBegin".equals(ln)) {
+                    // 형광펜 시작. HWP 바이너리에서는 PARA_RANGE_TAG sort=2,
+                    // data=24-bit BGR (한/글 2010 산출 파일 실측). 문자 폭 0 —
+                    // 텍스트 스트림에는 아무것도 쓰지 않고 위치만 표시한다.
+                    // 강조 텍스트는 이 요소의 형제 TEXT_NODE(.tail)로 이어진다.
+                    RunItem item = new RunItem();
+                    item.type = RunItem.Type.MARKPEN_BEGIN;
+                    item.markpenColor = parseMarkpenColor(getAttrStr(el, "color", "#FFFF00"));
+                    ri.items.add(item);
+                } else if ("markpenEnd".equals(ln)) {
+                    RunItem item = new RunItem();
+                    item.type = RunItem.Type.MARKPEN_END;
                     ri.items.add(item);
                 }
             }
@@ -571,6 +585,21 @@ public class SectionParser {
         return idx >= 0 ? tagName.substring(idx + 1) : tagName;
     }
 
+    /**
+     * HWPX 형광펜 색 "#RRGGBB" → PARA_RANGE_TAG 하위 24비트 BGR.
+     * 한/글 2010 실측: #FFFF00 (노랑) → data 0x00FFFF.
+     */
+    private static int parseMarkpenColor(String hex) {
+        try {
+            String s = hex.startsWith("#") ? hex.substring(1) : hex;
+            int rgb = Integer.parseInt(s, 16);
+            int r = (rgb >> 16) & 0xFF, g = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
+            return (b << 16) | (g << 8) | r;
+        } catch (NumberFormatException e) {
+            return 0x00FFFF; // 기본 노랑
+        }
+    }
+
     // ---- Text와 CharShapeRef 구성 ----
 
     /**
@@ -608,6 +637,10 @@ public class SectionParser {
         long controlMask = 0;
         int lastCharPrIDRef = -1; // 중복 제거를 위해 이전 run의 charPrIDRef 추적
         int lastFieldCtrlId = 0;  // fieldEnd와 짝을 맞추기 위한 마지막으로 열린 FIELD ctrlId
+        // 형광펜: markpenBegin 위치/색을 쌓아 두었다가 markpenEnd에서
+        // PARA_RANGE_TAG(sort=2, data=BGR)로 확정 (위치 = 컨트롤 문자 포함
+        // WCHAR 인덱스, end exclusive — 한/글 2010 실측과 동일).
+        java.util.Deque<int[]> markpenStack = new java.util.ArrayDeque<>();
 
         for (RunInfo ri : runs) {
             // Fix #2: charPrIDRef가 실제로 변경된 경우에만 새 charShapeRef 항목 추가
@@ -665,6 +698,19 @@ public class SectionParser {
                         charPos += 8; // 8 WCHAR
                         break;
                     }
+                    case MARKPEN_BEGIN: {
+                        markpenStack.push(new int[]{charPos, item.markpenColor});
+                        break;
+                    }
+                    case MARKPEN_END: {
+                        if (!markpenStack.isEmpty()) {
+                            int[] mk = markpenStack.pop();
+                            if (charPos > mk[0]) {
+                                para.rangeTags.add(new ParaRangeTag(mk[0], charPos, 2, mk[1]));
+                            }
+                        }
+                        break;
+                    }
                     case TEXT: {
                         if (item.text != null) {
                             for (int i = 0; i < item.text.length(); i++) {
@@ -689,6 +735,15 @@ public class SectionParser {
                         break;
                     }
                 }
+            }
+        }
+
+        // 짝 없는 markpenBegin: 문단 텍스트 끝에서 닫는다 (HWPX 렌더링과 동일하게
+        // "끝까지 강조"가 되며, 열린 채 버리면 형광펜이 통째로 사라진다).
+        while (!markpenStack.isEmpty()) {
+            int[] mk = markpenStack.pop();
+            if (charPos > mk[0]) {
+                para.rangeTags.add(new ParaRangeTag(mk[0], charPos, 2, mk[1]));
             }
         }
 
@@ -1094,6 +1149,20 @@ public class SectionParser {
         int heightBasis = parseHeightRelTo(heightRelTo); // PAPER=0, PAGE=1, ABSOLUTE=2
         tbl.objProperty = buildExtendedObjProperty(tbl.objProperty, textWrap,
                 widthBasis, heightBasis, sizeProtect, 2);
+
+        // 한/글은 글자처럼 취급(treatAsChar=1)된 표를 한 "글자"로 배치하므로
+        // 쪽 경계에서 나누지 못한다 — pageBreak=CELL 이어도 표가 통째로 다음
+        // 쪽으로 밀려 표 앞에 큰 공백이 남는다. (실측: treatAsChar 만 꺼도
+        // 같은 문서가 5쪽→4쪽으로 줄며 공백 소멸. 한/글 2010 이 직접 만든 표와
+        // 한컴 산출 양식의 표도 모두 treatAsChar=0.) python-hwpx 등 생성기가
+        // 표를 treatAsChar=1 로 내보내므로, 나눔이 켜진 최상위 표는 한컴과
+        // 같은 "자리 차지" 배치로 정규화한다. 중첩 표(깊이>1)는 셀 안
+        // 인라인 배치가 맞으므로 그대로 둔다.
+        boolean topLevelTable = NEST_DEPTH.get()[0] <= 1;
+        boolean wantsSplit = (tbl.property & 0x3) != 0; // 0 = 나누지 않음
+        if (topLevelTable && wantsSplit) {
+            tbl.objProperty &= ~1L; // treatAsChar 해제
+        }
 
         // hp:outMargin
         Element outMargin = getChildElement(tblEl, HP, "outMargin");
